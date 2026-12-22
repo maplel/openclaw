@@ -89,13 +89,41 @@ describe("Atlas sync Gateway actions", () => {
 
   it("keeps the in-progress run when the operator clicks while a sync is active", async () => {
     fetchGitHub.mockResolvedValueOnce(
-      Response.json({ workflow_runs: [{ id: 42, status: "in_progress" }] }),
+      Response.json({
+        workflow_runs: [{ id: 42, display_title: "Atlas sync 2026.11.5", status: "in_progress" }],
+      }),
     );
     expect((await call("start", { version: "2026.11.5" }))[1]).toMatchObject({
       id: 42,
       state: "running",
     });
     expect(fetchGitHub).toHaveBeenCalledOnce();
+  });
+
+  it("queues the requested stable sync during a main rebuild", async () => {
+    fetchGitHub
+      .mockResolvedValueOnce(
+        Response.json({
+          workflow_runs: [{ id: 41, display_title: "Atlas ARM64 abc", status: "in_progress" }],
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ workflow_run_id: 42 }));
+    expect((await call("start", { version: "2026.11.5" }))[1]).toMatchObject({
+      id: 42,
+      version: "2026.11.5",
+    });
+  });
+
+  it("keeps the most recent publication when a PR check ran later", async () => {
+    fetchGitHub
+      .mockResolvedValueOnce(Response.json({ workflow_runs: [{ event: "pull_request" }] }))
+      .mockResolvedValueOnce(
+        Response.json({ workflow_runs: [{ id: 42, run_number: 12, status: "queued" }] }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ workflow_runs: [{ id: 41, run_number: 11, status: "completed" }] }),
+      );
+    expect((await call("status"))[1]).toMatchObject({ run: { id: 42, state: "running" } });
   });
 
   it("logs the GitHub dispatch error and request ID with credentials redacted", async () => {
@@ -138,12 +166,58 @@ describe("Atlas sync Gateway actions", () => {
     ]);
     expect(warn).toHaveBeenCalledExactlyOnceWith("GitHub rejected the Atlas sync request", {
       method: "GET",
-      endpoint:
-        "/actions/workflows/atlas-sync-stable.yml/runs?branch=main&event=workflow_dispatch&per_page=1",
+      endpoint: "/actions/workflows/atlas-sync-stable.yml/runs?branch=main&per_page=1",
       status: 502,
       githubRequestId: "12AB:34CD",
       details: "",
     });
+  });
+
+  it("resolves the actual version of a main push from its verified commit", async () => {
+    const sha = "ab".repeat(20);
+    const tag = `atlas-linux-arm64-${sha}`;
+    fetchGitHub
+      .mockResolvedValueOnce(
+        Response.json({
+          workflow_runs: [
+            { id: 43, event: "push", head_sha: sha, status: "completed", conclusion: "success" },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          jobs: [{ name: "Publish Linux ARM64 artifact", conclusion: "success" }],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          tag_name: tag,
+          target_commitish: sha,
+          draft: false,
+          assets: [
+            {
+              name: "atlas-linux-arm64.tar.gz",
+              state: "uploaded",
+              browser_download_url: `https://github.com/maplel/openclaw/releases/download/${tag}/atlas-linux-arm64.tar.gz`,
+              size: 1024,
+              digest: `sha256:${"12".repeat(32)}`,
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          encoding: "base64",
+          content: Buffer.from('{"version":"2026.11.4"}').toString("base64"),
+        }),
+      );
+    expect((await call("status"))[1]).toMatchObject({
+      run: { state: "published", version: "2026.11.4", sha },
+    });
+    expect(fetchGitHub).toHaveBeenLastCalledWith(
+      `https://api.github.com/repos/maplel/openclaw/contents/package.json?ref=${sha}`,
+      expect.any(Object),
+    );
   });
 
   it.each([

@@ -1,7 +1,10 @@
-import { readFile } from "node:fs/promises";
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import { ErrorCodes, errorShape } from "../../../packages/gateway-protocol/src/index.js";
-import { readAtlasArm64Release } from "../../infra/atlas-arm64-release.js";
+import {
+  atlasTokenFile,
+  readAtlasArm64Release,
+  readAtlasToken,
+} from "../../infra/atlas-arm64-release.js";
 import { readResponseBodySnippet } from "../../infra/http-error-body.js";
 import { getUpdateSchedule } from "../../infra/update-status-state.js";
 import { redactSensitiveText } from "../../logging/redact.js";
@@ -11,22 +14,9 @@ import type { GatewayRequestHandlers } from "./types.js";
 
 const repository = "maplel/openclaw";
 const workflow = "/actions/workflows/atlas-sync-stable.yml";
-const latestRun = `${workflow}/runs?branch=main&event=workflow_dispatch&per_page=1`;
-const tokenFile = "OPENCLAW_ATLAS_SYNC_TOKEN_FILE";
+const latestRun = `${workflow}/runs?branch=main&per_page=1`;
 const log = createSubsystemLogger("gateway/atlas-sync");
 let dispatching = false;
-
-async function getToken() {
-  const filename = process.env[tokenFile]?.trim();
-  if (!filename) {
-    return null;
-  }
-  try {
-    return (await readFile(filename, "utf8")).trim() || null;
-  } catch {
-    throw new Error("The Gateway could not read the Atlas sync credential file.");
-  }
-}
 
 async function github(token: string, endpoint: string, body?: object) {
   const method = body ? "POST" : "GET";
@@ -67,12 +57,24 @@ function isRunId(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-async function readLatestRun(token: string) {
-  const data = await github(token, latestRun);
+async function readLatestRun(token: string, event?: "push" | "workflow_dispatch") {
+  const data = await github(token, event ? `${latestRun}&event=${event}` : latestRun);
   if (!Array.isArray(data?.workflow_runs)) {
     throw new Error("GitHub returned an invalid Atlas sync run list.");
   }
   return asNullableRecord(data.workflow_runs[0]);
+}
+
+async function readLatestPublication(token: string) {
+  const latest = await readLatestRun(token);
+  if (latest?.event !== "pull_request") {
+    return latest;
+  }
+  const [push, dispatch] = await Promise.all([
+    readLatestRun(token, "push"),
+    readLatestRun(token, "workflow_dispatch"),
+  ]);
+  return Number(push?.run_number ?? 0) > Number(dispatch?.run_number ?? 0) ? push : dispatch;
 }
 
 function runUrl(id: number) {
@@ -116,12 +118,29 @@ async function readRunResult(token: string, run: Record<string, unknown>) {
   } else if (publish?.conclusion === "failure" || publish?.conclusion === "timed_out") {
     state = "publishFailed";
   } else if (run.conclusion === "success" && publish?.conclusion === "success") {
-    const ref = await github(token, "/git/ref/heads/main");
-    const sha = asNullableRecord(ref?.object)?.sha;
+    const packaging =
+      run.event === "push" ||
+      (typeof run.head_sha === "string" && run.display_title === `Atlas ARM64 ${run.head_sha}`);
+    const sha = packaging
+      ? run.head_sha
+      : asNullableRecord((await github(token, "/git/ref/heads/main"))?.object)?.sha;
     if (typeof sha !== "string") {
       throw new Error("GitHub returned an invalid Atlas main commit.");
     }
-    const release = await readAtlasArm64Release(sha, AbortSignal.timeout(15_000));
+    const release = await readAtlasArm64Release(sha, AbortSignal.timeout(15_000), token);
+    if (release && packaging) {
+      // A packaging run carries a commit, not an upstream version. Resolve the
+      // package version from the same immutable revision as the verified asset.
+      const manifest = await github(token, `/contents/package.json?ref=${sha}`);
+      if (manifest?.encoding !== "base64" || typeof manifest.content !== "string") {
+        throw new Error("GitHub returned an invalid Atlas package manifest.");
+      }
+      const pkg = asNullableRecord(JSON.parse(Buffer.from(manifest.content, "base64").toString()));
+      if (typeof pkg?.version !== "string") {
+        throw new Error("The Atlas package manifest has no version.");
+      }
+      return { id: run.id, state: "published", runUrl: url, version: pkg.version, sha };
+    }
     return release
       ? { id: run.id, state: "published", runUrl: url, version, sha }
       : { id: run.id, state: "unpublished", runUrl: url, version };
@@ -139,14 +158,14 @@ export const atlasSyncHandlers: GatewayRequestHandlers = {
       return;
     }
     try {
-      const token = await getToken();
+      const token = await readAtlasToken();
       if (!token) {
         respond(true, { configured: false }, undefined);
         return;
       }
       const run = runId
         ? await github(token, `/actions/runs/${runId}`)
-        : await readLatestRun(token);
+        : await readLatestPublication(token);
       if (runId && run?.path !== ".github/workflows/atlas-sync-stable.yml") {
         throw new Error("The selected GitHub run is not an Atlas sync.");
       }
@@ -201,12 +220,16 @@ export const atlasSyncHandlers: GatewayRequestHandlers = {
     }
     dispatching = true;
     try {
-      const token = await getToken();
+      const token = await readAtlasToken();
       if (!token) {
-        throw new Error(`Set ${tokenFile} on the Gateway to connect Atlas to GitHub Actions.`);
+        throw new Error(`Set ${atlasTokenFile} on the Gateway to connect Atlas to GitHub Actions.`);
       }
-      const recent = await readLatestRun(token);
-      if (recent && isRunId(recent.id) && recent.status !== "completed") {
+      const recent = await readLatestRun(token, "workflow_dispatch");
+      if (
+        recent?.display_title === `Atlas sync ${version}` &&
+        isRunId(recent.id) &&
+        recent.status !== "completed"
+      ) {
         respond(true, await readRunResult(token, recent), undefined);
         return;
       }

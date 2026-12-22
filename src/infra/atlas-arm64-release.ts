@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import fs from "node:fs/promises";
+import fs, { readFile } from "node:fs/promises";
 import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -13,6 +13,19 @@ import {
 import { collectGitRuntimeErrors } from "./update-git-runtime.js";
 
 const repository = "maplel/openclaw";
+export const atlasTokenFile = "OPENCLAW_ATLAS_SYNC_TOKEN_FILE";
+
+export async function readAtlasToken() {
+  const filename = process.env[atlasTokenFile]?.trim();
+  if (!filename) {
+    return null;
+  }
+  try {
+    return (await readFile(filename, "utf8")).trim() || null;
+  } catch {
+    throw new Error("The Gateway could not read the Atlas sync credential file.");
+  }
+}
 
 function atlasReleaseTag(sha: string): string {
   if (!/^[0-9a-f]{40}$/.test(sha)) {
@@ -21,12 +34,14 @@ function atlasReleaseTag(sha: string): string {
   return `${ATLAS_ARM64_TAG_PREFIX}${sha}`;
 }
 
-export async function readAtlasArm64Release(sha: string, signal: AbortSignal) {
+export async function readAtlasArm64Release(sha: string, signal: AbortSignal, token?: string) {
   const tag = atlasReleaseTag(sha);
+  const credential = token ?? (await readAtlasToken());
   const releaseUrl = `https://github.com/${repository}/releases/tag/${tag}`;
   const response = await fetch(`https://api.github.com/repos/${repository}/releases/tags/${tag}`, {
     headers: {
       Accept: "application/vnd.github+json",
+      ...(credential ? { Authorization: `Bearer ${credential}` } : {}),
       "X-GitHub-Api-Version": "2026-03-10",
     },
     redirect: "error",

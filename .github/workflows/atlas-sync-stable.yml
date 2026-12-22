@@ -2,20 +2,25 @@ name: Sync Atlas with OpenClaw stable
 run-name: >-
   ${{ github.event_name == 'pull_request'
       && format('Verify Atlas PR #{0}', github.event.pull_request.number)
+      || ((github.event_name == 'push' || inputs.version == 'main')
+          && format('Atlas ARM64 {0}', github.sha))
       || format('Atlas sync {0}', inputs.version) }}
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
     inputs:
       version:
-        description: Official stable version shown in Atlas
+        description: Official stable version shown in Atlas, or main to package Atlas alone
         required: true
         type: string
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('atlas-verify-pr-{0}', github.event.pull_request.number) || 'atlas-sync-stable-main' }}
   cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -23,7 +28,7 @@ permissions:
 jobs:
   prepare:
     name: Prepare pull request
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'maplel/openclaw' && github.ref == 'refs/heads/main'
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.repository == 'maplel/openclaw' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     outputs:
       head: ${{ steps.commit.outputs.head }}
@@ -33,15 +38,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ (github.event_name == 'push' || inputs.version == 'main') && github.sha || 'main' }}
           fetch-depth: 0
           persist-credentials: false
       - name: Assemble candidate
         id: candidate
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.event_name == 'push' && 'main' || inputs.version }}
         run: |
           set -euo pipefail
+          # Package the event commit without merging upstream for Atlas-only changes.
+          if [[ "$VERSION" == main ]]; then
+            echo "current=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$VERSION"
           git fetch --no-tags https://github.com/openclaw/openclaw.git "refs/tags/$tag"
@@ -259,7 +269,7 @@ jobs:
     name: Build Linux ARM64 artifact
     needs: [prepare, land]
     if: >-
-      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.prepare.result == 'success' &&
+      ${{ !cancelled() && github.event_name != 'pull_request' && needs.prepare.result == 'success' &&
           (needs.land.result == 'success' || needs.prepare.outputs.current != '') }}
     runs-on: ubuntu-24.04-arm
     outputs:
@@ -315,7 +325,7 @@ jobs:
   publish-runtime:
     name: Publish Linux ARM64 artifact
     needs: build-runtime
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.build-runtime.result == 'success' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.build-runtime.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

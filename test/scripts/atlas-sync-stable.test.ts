@@ -4,6 +4,7 @@ import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, describe, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 import {
+  evaluateWorkflow,
   readWorkflow,
   readWorkflowOutputs,
   requiredWorkflowStep,
@@ -85,7 +86,39 @@ function fixture(kind: "clean" | "generated" | "mixed" | "no-marker" | "deleted"
   return { root, repo, bin, git, run, base, upstream, output, summary };
 }
 
+it("routes Atlas main pushes through the published ARM64 build without exposing PR publication", () => {
+  const sha = "a".repeat(40);
+  const push = { eventName: "push", repository: "maplel/openclaw", sha } as const;
+  expect(evaluateWorkflow(jobs.prepare.if, push)).toBe(true);
+  expect(evaluateWorkflow(jobs.prepare.steps[0].with.ref, push)).toBe(sha);
+  expect(
+    evaluateWorkflow(requiredWorkflowStep(steps, "Assemble candidate").env?.VERSION, push),
+  ).toBe("main");
+  const additionalNeeds = {
+    prepare: { result: "success", outputs: { current: sha } },
+    land: { result: "skipped", outputs: { sha: "" } },
+    "build-runtime": { result: "success", outputs: {} },
+  } as const;
+  const run = { ...push, additionalNeeds };
+  expect(evaluateWorkflow(jobs["build-runtime"].if, run)).toBe(true);
+  expect(evaluateWorkflow(jobs["build-runtime"].env.ATLAS_COMMIT, run)).toBe(sha);
+  expect(evaluateWorkflow(jobs["publish-runtime"].if, run)).toBe(true);
+  expect(evaluateWorkflow(jobs["publish-runtime"].if, { ...run, eventName: "pull_request" })).toBe(
+    false,
+  );
+});
+
 describe.skipIf(process.platform !== "linux")("Atlas stable sync candidate", () => {
+  it("packages the selected Atlas checkout without merging or fetching upstream", () => {
+    const { git, run, base, output } = fixture("mixed");
+    expect(
+      run("Assemble candidate", undefined, { VERSION: "main", GIT_ALLOW_PROTOCOL: "none" }),
+    ).toMatchObject({ status: 0 });
+    expect(readWorkflowOutputs(output)).toEqual({ current: base });
+    expect(git("rev-parse", "HEAD")).toBe(base);
+    expect(git("status", "--porcelain")).toBe("");
+  });
+
   it.each(["clean", "generated"] as const)("commits a %s merge", (kind) => {
     const { root, repo, bin, git, run, base, upstream, output } = fixture(kind);
     expect(run("Assemble candidate")).toMatchObject({ status: 0 });

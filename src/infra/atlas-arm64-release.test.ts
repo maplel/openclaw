@@ -23,6 +23,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   await fs.rm(stagingRoot, { force: true, recursive: true });
 });
@@ -67,6 +68,23 @@ function offerArchive(body: Buffer, digest = createHash("sha256").update(body).d
 const stage = () => stageAtlasArm64Release({ root, stagingRoot, sha, timeoutMs: 5000 });
 
 describe("Atlas ARM64 release staging", () => {
+  it("uses the Atlas credential only for the fixed GitHub API origin", async () => {
+    const file = path.join(stagingRoot, "credential");
+    await fs.writeFile(file, "fixture-only\n");
+    vi.stubEnv("OPENCLAW_ATLAS_SYNC_TOKEN_FILE", file);
+    offerArchive(await makeRuntimeArchive());
+    await stage();
+    expect(fetchGitHub).toHaveBeenNthCalledWith(
+      1,
+      `https://api.github.com/repos/maplel/openclaw/releases/tags/${tag}`,
+      expect.objectContaining({
+        redirect: "error",
+        headers: expect.objectContaining({ Authorization: "Bearer fixture-only" }),
+      }),
+    );
+    expect(fetchGitHub.mock.calls[1]?.[1]?.headers).toBeUndefined();
+  });
+
   it("stages the published runtime for the exact commit", async () => {
     offerArchive(await makeRuntimeArchive());
     await stage();
